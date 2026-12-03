@@ -9,7 +9,10 @@
 //! a piece at a time through [`Stream::reader`], or whole, once, by the
 //! first [`Stream::load`] that reads it — what a gate that reads the whole
 //! content asks for, and nothing else does. A read that fails says so, as
-//! [`Unread`]; it is never taken for content.
+//! [`Unread`]; it is never taken for content. A Stream may be read whole
+//! only up to a most ([`Stream::whole_within`]): kept content longer than
+//! that is refused, never read whole — the ceiling a step that must hold a
+//! Message whole takes it to (`runtime-model.md` section 3).
 
 mod error;
 
@@ -43,6 +46,9 @@ pub struct Stream {
     // and a path's read decode the Stream once between them. A read that
     // failed decides nothing and is not kept here.
     text: Arc<OnceLock<Result<Box<str>, Utf8Error>>>,
+    /// The most kept content is read whole to: past it, [`Stream::load`]
+    /// refuses and reads nothing.
+    whole: u64,
 }
 
 #[derive(Clone)]
@@ -70,6 +76,7 @@ impl Stream {
             media_type,
             body: Body::Held(bytes.into()),
             text: Arc::default(),
+            whole: u64::MAX,
         }
     }
 
@@ -91,7 +98,19 @@ impl Stream {
                 failed: Mutex::new(None),
             })),
             text: Arc::default(),
+            whole: u64::MAX,
         }
+    }
+
+    /// The same Stream, its kept content read whole only up to `most` bytes:
+    /// longer, [`Stream::load`] refuses it and reads nothing, saying so as
+    /// [`Unread::too_large`], while [`Stream::reader`] reads it in pieces
+    /// still. What a step that must hold a Message whole takes it to; content
+    /// held in memory is whole already, and is not held to it.
+    #[must_use]
+    pub fn whole_within(mut self, most: u64) -> Self {
+        self.whole = most;
+        self
     }
 
     #[must_use]
@@ -147,10 +166,13 @@ impl Stream {
     /// # Errors
     /// Where kept content could not be read, or was not as long as kept. A
     /// failure is not kept as the answer: the next call reads again, since
-    /// what failed once may be read the next time.
+    /// what failed once may be read the next time. Kept content longer than
+    /// the most it is read whole to ([`Stream::whole_within`]) is refused
+    /// without a read, every time.
     pub fn load(&self) -> Result<&[u8], Unread> {
         match &self.body {
             Body::Held(bytes) => Ok(bytes),
+            Body::Kept(kept) if kept.length > self.whole => Err(kept.refused(self.whole)),
             Body::Kept(kept) => kept.load(),
         }
     }
@@ -214,6 +236,14 @@ impl Kept {
 
     fn failed(&self) -> std::sync::MutexGuard<'_, Option<Unread>> {
         self.failed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Not read whole, being above `most`: kept as why the last whole read
+    /// failed, so [`Stream::unread`] says so.
+    fn refused(&self, most: u64) -> Unread {
+        let refused = Unread::too_large(self.length, most);
+        *self.failed() = Some(refused.clone());
+        refused
     }
 
     fn read_whole(&self) -> Result<Arc<[u8]>, Unread> {
@@ -392,6 +422,7 @@ mod tests {
             panic!("the first read fails");
         };
         assert_eq!(unread.kind(), io::ErrorKind::TimedOut);
+        assert!(!unread.is_too_large(), "a read that failed, not a refusal");
         assert_eq!(
             io::Error::from(unread.clone()).kind(),
             io::ErrorKind::TimedOut
@@ -403,5 +434,33 @@ mod tests {
             "read again, not kept as the answer"
         );
         assert!(kept.unread().is_none(), "read since");
+    }
+
+    #[test]
+    fn kept_content_above_the_most_it_is_read_whole_to_is_refused_unread() {
+        let content = Arc::new(Counted(b"<Order/>".to_vec(), AtomicUsize::new(0)));
+        let above = Stream::kept(StreamId::new(5), 8, None, Arc::clone(&content) as _);
+        let above = above.whole_within(7);
+        let refused = above.load().expect_err("one byte above its most");
+        assert!(refused.is_too_large(), "{refused}");
+        assert_eq!(refused.kind(), io::ErrorKind::FileTooLarge);
+        assert!(
+            refused.message().contains("8 bytes, above the 7"),
+            "{refused}"
+        );
+        assert_eq!(above.unread(), Some(refused.clone()), "said as unread");
+        assert_eq!(above.text(), Err(TextError::Unread(refused)));
+        assert_eq!(content.1.load(Ordering::Relaxed), 0, "nothing was read");
+        let mut piece = [0u8; 8];
+        above
+            .reader()
+            .expect("a reader")
+            .read_exact(&mut piece)
+            .expect("read in pieces still");
+        assert_eq!(&piece, b"<Order/>");
+        let at = Stream::kept(StreamId::new(6), 8, None, content as _).whole_within(8);
+        assert_eq!(at.load().expect("at its most"), b"<Order/>");
+        let held = Stream::new(StreamId::new(7), b"held".to_vec(), None).whole_within(1);
+        assert_eq!(held.load().expect("in memory already"), b"held");
     }
 }

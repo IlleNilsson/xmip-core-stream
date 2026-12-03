@@ -7,11 +7,14 @@ use std::str::Utf8Error;
 /// Why kept content could not be read whole: the kind of the failure, as
 /// [`io::ErrorKind`] names it, and what was met. Content that is not as long
 /// as kept is [`io::ErrorKind::UnexpectedEof`] where it is shorter and
-/// [`io::ErrorKind::InvalidData`] where it is longer.
+/// [`io::ErrorKind::InvalidData`] where it is longer; content longer than
+/// the most its Stream is read whole to was not read at all
+/// ([`Unread::too_large`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unread {
     kind: io::ErrorKind,
     message: String,
+    above: bool,
 }
 
 impl Unread {
@@ -20,7 +23,30 @@ impl Unread {
         Self {
             kind,
             message: message.into(),
+            above: false,
         }
+    }
+
+    /// Content of `length` bytes not read whole, being above the `most` its
+    /// Stream is read whole to (`Stream::whole_within`): of the kind
+    /// [`io::ErrorKind::FileTooLarge`], and nothing of it was read.
+    #[must_use]
+    pub fn too_large(length: u64, most: u64) -> Self {
+        Self {
+            above: true,
+            ..Self::new(
+                io::ErrorKind::FileTooLarge,
+                format!("the Stream is {length} bytes, above the {most} it is read whole to"),
+            )
+        }
+    }
+
+    /// Whether it was not read whole for being above the most its Stream is
+    /// read whole to ([`Unread::too_large`]), rather than for a read that
+    /// failed.
+    #[must_use]
+    pub const fn is_too_large(&self) -> bool {
+        self.above
     }
 
     /// The kind of the failure, as the read that met it named it.

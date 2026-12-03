@@ -15,7 +15,12 @@ converts into an `io::Error` of that kind; a failure is never empty content,
 and it is not kept as the answer: the next call reads again.
 `Stream::unread` says why the last whole read failed, where none has
 succeeded since, so a caller whose gate refused can tell a Stream that could
-not be read from content that was refused.
+not be read from content that was refused. `Stream::whole_within` sets the
+most kept content is read whole to: longer, `load` refuses it without a
+read, `Unread::too_large`, while `reader` reads it in pieces still — the
+ceiling a step that must hold a Message whole takes it to, which arrival
+sets from its Receive Location's and refuses in words above
+(`doc/architecture/runtime-model.md` section 3; open problem 38).
 
 `Stream::text` reads the bytes as UTF-8 once, on the first call that reads
 them, and keeps the answer for every clone of the Stream: a contract's
